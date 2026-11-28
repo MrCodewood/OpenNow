@@ -117,6 +117,9 @@ jobs:
           replace('        startTransport(session, settings, transportGeneration)', '        startTransport(session, settings, transportGeneration)\n        fireOsUsbMouse.start()')
           replace('    fun stop() {', '    fun stop() {\n        fireOsUsbMouse.stop()')
           replace('    private fun dispatchMouseLikePointer(event: MotionEvent): Boolean {', '    private fun dispatchMouseLikePointer(event: MotionEvent): Boolean {\n        if (fireOsUsbMouse.active && event.device?.vendorId == 0x8266 && event.device?.productId == 0x3020) return true')
+          replace('private const val MOUSE_MOVE_MIN_SEND_INTERVAL_MS = 8L', 'private const val MOUSE_MOVE_MIN_SEND_INTERVAL_MS = 4L')
+          replace('StreamVideoSurface(context, settings.hdrEnabled, shouldPreferDirectSdrSurface(settings))', 'StreamVideoSurface(context, settings.hdrEnabled, Build.VERSION.SDK_INT != 25 && shouldPreferDirectSdrSurface(settings))')
+          replace('            track.addSink(candidate)\n            recordStreamDiagnostic("video renderer sink attached")', '            track.addSink(candidate)\n            if (Build.VERSION.SDK_INT == 25) {\n                signaling?.requestKeyframe(reason = "transport_reconnect", backlogFrames = 0, attempt = 1)\n            }\n            recordStreamDiagnostic("video renderer sink attached")')
           p.write_text(s)
           (base / "FireOsUsbMouse.kt").write_text(r'''
           package com.opencloudgaming.opennow
@@ -197,6 +200,7 @@ jobs:
                   connection = c; iface = i; active = true
                   val token = ++generation
                   Thread {
+                      runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
                       val request = UsbRequest()
                       try {
                       if (!request.initialize(c, ep)) return@Thread
@@ -311,6 +315,6 @@ jobs:
           "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
       - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-FireOS-USB-Test
+          name: OpenNOW-FireOS-USB-Latency-Resume-Test
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
