@@ -1,131 +1,68 @@
 name: OpenNOW FireOS Build
-
 on:
   push:
-    branches:
-      - android-native
+    branches: [android-native]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-24.04
-
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
-
     steps:
       - uses: actions/checkout@v5
-
       - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Setup Gradle cache
-        uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v4
         with:
           cache-read-only: false
-
-      - name: Restore Android SDK cache
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
           path: |
             /usr/local/lib/android/sdk/platforms/android-37.2
             /usr/local/lib/android/sdk/build-tools/36.0.0
             /usr/local/lib/android/sdk/cmake/3.22.1
           key: fireos-sdk-37.2-v1-${{ runner.os }}
-
       - name: Setup Android SDK
         run: |
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)
-
           if [ -z "$SDKMANAGER" ]; then
             mkdir -p "$ANDROID_HOME/cmdline-tools"
-
-            curl -fL --retry 3 \
-              https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
-              -o /tmp/android-tools.zip
-
+            curl -fL --retry 3 https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip -o /tmp/android-tools.zip
             unzip -q /tmp/android-tools.zip -d /tmp/android-tools
-
-            mv /tmp/android-tools/cmdline-tools \
-              "$ANDROID_HOME/cmdline-tools/latest"
-
+            mv /tmp/android-tools/cmdline-tools "$ANDROID_HOME/cmdline-tools/latest"
             SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           fi
-
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-
           yes | "$SDKMANAGER" --channel=3 --licenses || true
-
-          "$SDKMANAGER" --channel=3 --install \
-            "platform-tools" \
-            "platforms;android-37.2" \
-            "build-tools;36.0.0" \
-            "cmake;3.22.1"
-
-      - name: Fix CMake compatibility
-        run: |
-          CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin"
-
-          test -x "$CMAKE_BIN/cmake"
-
-          echo "$CMAKE_BIN" >> "$GITHUB_PATH"
-          echo "CMAKE=$CMAKE_BIN/cmake" >> "$GITHUB_ENV"
-
-          "$CMAKE_BIN/cmake" --version
-
+          "$SDKMANAGER" --channel=3 --install "platform-tools" "platforms;android-37.2" "build-tools;36.0.0" "cmake;3.22.1"
+          echo "$ANDROID_HOME/cmake/3.22.1/bin" >> "$GITHUB_PATH"
+          echo "CMAKE=$ANDROID_HOME/cmake/3.22.1/bin/cmake" >> "$GITHUB_ENV"
       - name: Adjust Android SDK version
         run: |
-          python3 - <<'PY'
+          python3 - <<'PYCODE'
           from pathlib import Path
           import re
-
           p = Path("android/app/build.gradle.kts")
-          s = p.read_text()
-
-          s, count = re.subn(
-              r'compileSdk\s*=\s*37\b',
-              'compileSdk {\n'
-              '    version = release(37) {\n'
-              '        minorApiLevel = 2\n'
-              '    }\n'
-              '}',
-              s
-          )
-
-          assert count == 1, "compileSdk configuration not found"
+          s, count = re.subn(r'compileSdk\s*=\s*37\b', 'compileSdk {\n    version = release(37) {\n        minorApiLevel = 2\n    }\n}', p.read_text())
+          assert count == 1
           p.write_text(s)
-          PY
-
+          PYCODE
       - name: Check Android dependencies
         working-directory: android
         run: |
           chmod +x gradlew
-
-          ./gradlew :app:checkDebugAarMetadata \
-            -x :app:buildNvst
-
+          ./gradlew :app:checkDebugAarMetadata -x :app:buildNvst
       - name: Setup Rust Android targets
-        run: |
-          rustup target add \
-            aarch64-linux-android \
-            armv7-linux-androideabi \
-            i686-linux-android \
-            x86_64-linux-android
-
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
       - name: Get Rust compiler version
         id: rust-version
-        run: |
-          echo "version=$(rustc --version | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Rust build cache
-        uses: actions/cache/restore@v4
+        run: echo "version=$(rustc --version | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
         id: rust-cache
         with:
           path: |
@@ -135,14 +72,10 @@ jobs:
           key: fireos-rust-v2-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('android/nvst/**', 'android/scripts/build_nvst.py', 'android/app/build.gradle.kts') }}
           restore-keys: |
             fireos-rust-v2-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-
-
       - name: Build native libraries
         working-directory: android
-        run: |
-          ./gradlew :app:buildNvst --stacktrace
-
-      - name: Save Rust build cache
-        uses: actions/cache/save@v4
+        run: ./gradlew :app:buildNvst --stacktrace
+      - uses: actions/cache/save@v4
         if: steps.rust-cache.outputs.cache-hit != 'true'
         with:
           path: |
@@ -150,17 +83,234 @@ jobs:
             ~/.cargo/git
             android/nvst/target
           key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+      - name: Apply FireOS USB patch
+        run: |
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          import re, json
+          root = Path("android/app")
+          p = root / "build.gradle.kts"
+          s = p.read_text()
+          s, n = re.subn(r'applicationId = "com.opencloudgaming.opennow"', 'applicationId = "com.opencloudgaming.opennow.fireos"', s)
+          assert n == 1
+          s = s.replace('(!buildingPlayReleaseBundle).toString())', '(!buildingPlayReleaseBundle).toString())', 1)
+          s = s.replace('buildConfigField("boolean", "APK_UPDATES_SUPPORTED", (!buildingPlayReleaseBundle).toString())', 'buildConfigField("boolean", "APK_UPDATES_SUPPORTED", "false")')
+          p.write_text(s)
+          for p in root.rglob("google-services.json"):
+              d = json.loads(p.read_text())
+              for c in d.get("client", []):
+                  a = c["client_info"]["android_client_info"]
+                  if a["package_name"] == "com.opencloudgaming.opennow":
+                      a["package_name"] = "com.opencloudgaming.opennow.fireos"
+              p.write_text(json.dumps(d))
+          p = root / "src/main/AndroidManifest.xml"
+          s = p.read_text().replace('android:label="@string/app_name"', 'android:label="OpenNOW FireOS"')
+          p.write_text(s)
+          base = root / "src/main/java/com/opencloudgaming/opennow"
+          p = base / "Streaming.kt"
+          s = p.read_text()
+          def replace(old, new):
+              global s
+              assert s.count(old) == 1, old
+              s = s.replace(old, new)
+          replace('    private val appContext = context.applicationContext', '    private val appContext = context.applicationContext\n    private val fireOsUsbMouse by lazy { FireOsUsbMouse(appContext, ::hasReadyInputChannel, ::sendRawMouseMove, ::sendExternalMouseButton, ::sendTouchMouseWheel) }')
+          replace('        startTransport(session, settings, transportGeneration)', '        startTransport(session, settings, transportGeneration)\n        fireOsUsbMouse.start()')
+          replace('    fun stop() {', '    fun stop() {\n        fireOsUsbMouse.stop()')
+          replace('    private fun dispatchMouseLikePointer(event: MotionEvent): Boolean {', '    private fun dispatchMouseLikePointer(event: MotionEvent): Boolean {\n        if (fireOsUsbMouse.active && event.device?.vendorId == 0x8266 && event.device?.productId == 0x3020) return true')
+          p.write_text(s)
+          (base / "FireOsUsbMouse.kt").write_text(r'''
+          package com.opencloudgaming.opennow
 
+          import android.app.PendingIntent
+          import android.content.*
+          import android.hardware.usb.*
+          import android.os.Handler
+          import android.os.Looper
+          import android.util.Log
+          import java.nio.ByteBuffer
+
+          /** Experimental Hama WKM-200 HID report transport for API 25. */
+          internal class FireOsUsbMouse(private val context: Context,
+              private val ready: () -> Boolean, private val move: (Int, Int) -> Boolean,
+              private val button: (Int, Boolean) -> Boolean, private val wheel: (Int) -> Unit) {
+              private val manager = context.getSystemService(Context.USB_SERVICE) as? UsbManager
+              private val main = Handler(Looper.getMainLooper())
+              private val action = context.packageName + ".USB_MOUSE_PERMISSION"
+              @Volatile private var generation = 0
+              @Volatile var active = false
+                  private set
+              private var registered = false
+              private var connection: UsbDeviceConnection? = null
+              private var iface: UsbInterface? = null
+              private var buttons = 0
+              private val receiver = object : BroadcastReceiver() {
+                  override fun onReceive(c: Context, intent: Intent) {
+                      if (intent.action == action && intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
+                          val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+                          if (registered && device != null && manager?.hasPermission(device) == true) {
+                              try { open(device) } catch (e: Exception) {
+                                  Log.w("FireOsUsbMouse", "USB open failed", e)
+                                  stop()
+                              }
+                          }
+                      }
+                      if (intent.action == UsbManager.ACTION_USB_DEVICE_DETACHED && active) {
+                          val device = intent.getParcelableExtra<UsbDevice>(UsbManager.EXTRA_DEVICE)
+                          if (device?.vendorId == 0x8266 && device.productId == 0x3020) stop()
+                      }
+                  }
+              }
+              fun start() {
+                  if (android.os.Build.VERSION.SDK_INT != 25 || registered) return
+                  val manager = manager ?: return
+                  val device = manager.deviceList.values.firstOrNull { it.vendorId == 0x8266 && it.productId == 0x3020 } ?: return
+                  context.registerReceiver(receiver, IntentFilter(action).apply { addAction(UsbManager.ACTION_USB_DEVICE_DETACHED) })
+                  registered = true
+                  try {
+                      if (manager.hasPermission(device)) open(device) else manager.requestPermission(device,
+                          PendingIntent.getBroadcast(context, 0, Intent(action).setPackage(context.packageName), PendingIntent.FLAG_UPDATE_CURRENT))
+                  } catch (e: Exception) {
+                      Log.w("FireOsUsbMouse", "USB permission/open failed", e)
+                      stop()
+                  }
+              }
+              private fun open(device: UsbDevice) {
+                  if (active) return
+                  val i = (0 until device.interfaceCount).map { device.getInterface(it) }.firstOrNull {
+                      it.interfaceClass == 3 && it.interfaceSubclass == 1 && it.interfaceProtocol == 2
+                  } ?: return
+                  val ep = (0 until i.endpointCount).map { i.getEndpoint(it) }.firstOrNull {
+                      it.direction == UsbConstants.USB_DIR_IN && it.type == UsbConstants.USB_ENDPOINT_XFER_INT
+                  } ?: return
+                  val c = manager?.openDevice(device) ?: return
+                  if (!c.claimInterface(i, true)) { c.close(); return }
+                  val descriptor = ByteArray(4096)
+                  val length = c.controlTransfer(0x81, 6, 0x2200, i.id, descriptor, descriptor.size, 1000)
+                  val fields = if (length > 0) parseDescriptor(descriptor.copyOf(length)) else emptyList()
+                  val reportMode = fields.any { it.page == 1 && it.usage == 0x30 && it.relative } &&
+                      fields.any { it.page == 1 && it.usage == 0x31 && it.relative } &&
+                      c.controlTransfer(0x21, 0x0b, 1, i.id, null, 0, 500) >= 0
+                  if (!reportMode && c.controlTransfer(0x21, 0x0b, 0, i.id, null, 0, 500) < 0) {
+                      c.releaseInterface(i); c.close(); return
+                  }
+                  Log.i("FireOsUsbMouse", "reportMode=$reportMode fields=$fields")
+                  connection = c; iface = i; active = true
+                  val token = ++generation
+                  Thread {
+                      val request = UsbRequest()
+                      try {
+                      if (!request.initialize(c, ep)) return@Thread
+                      val buffer = ByteBuffer.allocateDirect(ep.maxPacketSize)
+                      while (generation == token) {
+                          buffer.clear()
+                          if (!request.queue(buffer, buffer.capacity())) break
+                          if (c.requestWait() != request) break
+                          if (buffer.position() < (if (reportMode) 1 else 3)) continue
+                          val packet = ByteArray(buffer.position()) { buffer.get(it) }
+                          val decoded = if (reportMode) decode(packet, fields) else intArrayOf(packet[0].toInt() and 7, packet[1].toInt(), packet[2].toInt(), 0, 7)
+                          if (decoded == null) continue
+                          val dx = decoded[1]; val dy = decoded[2]
+                          main.post {
+                              if (generation == token && ready()) {
+                                  if (dx != 0 || dy != 0) move(dx, dy)
+                                  val mask = (buttons and decoded[4].inv()) or decoded[0]
+                                  if (decoded[3] != 0) wheel(decoded[3] * 120)
+                                  for ((bit, id) in listOf(1 to 1, 2 to 3, 4 to 2, 8 to 4, 16 to 5)) {
+                                      if ((buttons and bit) != (mask and bit)) button(id, mask and bit != 0)
+                                  }
+                                  buttons = mask
+                              }
+                          }
+                      }
+                      } catch (e: Exception) {
+                          Log.w("FireOsUsbMouse", "USB read ended", e)
+                      } finally {
+                          runCatching { request.close() }
+                          main.post { if (generation == token) stop() }
+                      }
+                  }.apply { name = "FireOsUsbMouse"; isDaemon = true; start() }
+                  Log.i("FireOsUsbMouse", "USB mouse claimed")
+              }
+              private data class Field(val id: Int, val offset: Int, val size: Int, val page: Int, val usage: Int, val signed: Boolean, val relative: Boolean)
+              private data class Global(var page: Int = 0, var min: Int = 0, var size: Int = 0, var count: Int = 0, var id: Int = 0)
+              private fun parseDescriptor(d: ByteArray): List<Field> {
+                  val result = mutableListOf<Field>(); val offsets = mutableMapOf<Int, Int>()
+                  var g = Global(); val stack = mutableListOf<Global>(); val usages = mutableListOf<Int>()
+                  var lo = -1; var hi = -1; var p = 0
+                  while (p < d.size) {
+                      val prefix = d[p++].toInt() and 255
+                      if (prefix == 254) { if (p + 2 > d.size) break; val n = d[p].toInt() and 255; p += n + 2; continue }
+                      val n = if (prefix and 3 == 3) 4 else prefix and 3
+                      if (p + n > d.size) break
+                      var v = 0; for (j in 0 until n) v = v or ((d[p++].toInt() and 255) shl (8*j))
+                      val signed = if (n in 1..3) (v shl (32-n*8)) shr (32-n*8) else v
+                      val tag = prefix shr 4
+                      when ((prefix shr 2) and 3) {
+                          1 -> when (tag) {
+                              0 -> g.page = v; 1 -> g.min = signed; 7 -> g.size = v; 8 -> g.id = v; 9 -> g.count = v
+                              10 -> stack.add(g.copy()); 11 -> if (stack.isNotEmpty()) g = stack.removeAt(stack.lastIndex)
+                          }
+                          2 -> when (tag) { 0 -> usages.add(v); 1 -> lo = v; 2 -> hi = v }
+                          0 -> {
+                              if (tag == 8) {
+                                  if (g.size !in 1..32 || g.count !in 0..1024) return emptyList()
+                                  var offset = offsets[g.id] ?: 0
+                                  for (j in 0 until g.count) {
+                                      val u = usages.getOrNull(j) ?: if (lo >= 0 && hi >= lo) (lo+j).coerceAtMost(hi) else usages.lastOrNull() ?: 0
+                                      val page = if (u ushr 16 != 0) u ushr 16 else g.page
+                                      if (v and 3 == 2) result.add(Field(g.id, offset, g.size, page, u and 65535, g.min < 0, v and 4 != 0))
+                                      offset += g.size
+                                  }
+                                  offsets[g.id] = offset
+                              }
+                              usages.clear(); lo = -1; hi = -1
+                          }
+                      }
+                  }
+                  return result
+              }
+              private fun decode(packet: ByteArray, fields: List<Field>): IntArray? {
+                  val numbered = fields.any { it.id != 0 }; val id = if (numbered) packet[0].toInt() and 255 else 0
+                  val out = IntArray(5); var matched = false
+                  for (f in fields) {
+                      if (f.id != id) continue
+                      val start = f.offset + if (numbered) 8 else 0
+                      if (start + f.size > packet.size * 8) continue
+                      var value = 0
+                      for (j in 0 until f.size) if ((packet[(start+j)/8].toInt() and (1 shl ((start+j)%8))) != 0) value = value or (1 shl j)
+                      if (f.signed && f.size < 32) value = (value shl (32-f.size)) shr (32-f.size)
+                      if (f.page == 9 && f.usage in 1..5) {
+                          val bit = 1 shl (f.usage-1); out[4] = out[4] or bit; if (value != 0) out[0] = out[0] or bit; matched = true
+                      }
+                      if (f.page == 1 && f.relative) when (f.usage) {
+                          0x30 -> { out[1] = value; matched = true }; 0x31 -> { out[2] = value; matched = true }; 0x38 -> { out[3] = value; matched = true }
+                      }
+                  }
+                  return if (matched) out else null
+              }
+              fun stop() {
+                  generation++; active = false
+                  for ((bit, id) in listOf(1 to 1, 2 to 3, 4 to 2, 8 to 4, 16 to 5)) if (buttons and bit != 0) button(id, false)
+                  buttons = 0
+                  val c = connection
+                  iface?.let { c?.controlTransfer(0x21, 0x0b, 1, it.id, null, 0, 500); c?.releaseInterface(it) }
+                  c?.close(); connection = null; iface = null
+                  if (registered) { context.unregisterReceiver(receiver); registered = false }
+              }
+          }
+          ''' )
+          PYCODE
       - name: Build APK
         working-directory: android
+        run: ./gradlew assembleDebug --stacktrace --build-cache
+      - name: Verify parallel package
         run: |
-          cmake --version
-
-          ./gradlew assembleDebug --stacktrace --build-cache
-
-      - name: Upload APK
-        uses: actions/upload-artifact@v4
+          APK=$(find android/app/build/outputs/apk/debug -name '*.apk' | head -n 1)
+          test -n "$APK"
+          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" | grep -F "package: name='com.opencloudgaming.opennow.fireos'"
+          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
+      - uses: actions/upload-artifact@v4
         with:
-          name: OpenNOW-FireOS-Test
+          name: OpenNOW-FireOS-USB-Test
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
