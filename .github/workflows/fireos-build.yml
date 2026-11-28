@@ -317,3 +317,4 @@ jobs:
           name: OpenNOW-FireOS-USB-60FPS-Test
           path: android/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
+          
