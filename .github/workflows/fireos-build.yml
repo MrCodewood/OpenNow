@@ -16,6 +16,7 @@ jobs:
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      CMAKE_POLICY_VERSION_MINIMUM: '3.5'
 
     steps:
       - uses: actions/checkout@v4
@@ -54,16 +55,21 @@ jobs:
             "build-tools;36.0.0" \
             "cmake;3.22.1"
 
+      - name: Fix CMake compatibility
+        run: |
+          CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin"
+          test -x "$CMAKE_BIN/cmake"
+          echo "$CMAKE_BIN" >> "$GITHUB_PATH"
+          echo "CMAKE=$CMAKE_BIN/cmake" >> "$GITHUB_ENV"
+          "$CMAKE_BIN/cmake" --version
+
       - name: Setup Rust Android targets
         run: |
-          rustup show
           rustup target add \
             aarch64-linux-android \
             armv7-linux-androideabi \
             i686-linux-android \
             x86_64-linux-android
-
-          rustup target list --installed
 
       - name: Adjust Android SDK version
         run: |
@@ -73,6 +79,7 @@ jobs:
       - name: Build APK
         working-directory: android
         run: |
+          cmake --version
           chmod +x gradlew
           ./gradlew assembleDebug --stacktrace
 
