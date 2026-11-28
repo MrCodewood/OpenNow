@@ -334,8 +334,11 @@ jobs:
       - name: Build APK
         working-directory: android
         run: ./gradlew assembleDebug --stacktrace --build-cache
-      - name: Verify parallel package and signature (v3)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: OpenNOW-FireOS-USB-Stable-${{ env.MOUSE_INTERVAL_MS }}ms
+          path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+      - name: Verify APK (v4)
         run: |
-          APK=$(find android/app/build/outputs/apk/debug -name '*.apk' | head -n 1)
-          test -n "$APK"
-          "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" | grep -F "package: name='com.opencloudgaming.opennow.f
+          APK=$(find android/app/build/o
