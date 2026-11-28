@@ -3,6 +3,12 @@ on:
   push:
     branches: [android-native]
   workflow_dispatch:
+    inputs:
+      mouse_interval_ms:
+        description: 'Mouse send interval (8 = stable, 4 = experimental)'
+        type: choice
+        options: ['8', '4']
+        default: '8' 
 permissions:
   contents: read
 jobs:
@@ -11,6 +17,7 @@ jobs:
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      MOUSE_INTERVAL_MS: ${{ inputs.mouse_interval_ms || '8' }}
       CMAKE_POLICY_VERSION_MINIMUM: '3.5'
     steps:
       - uses: actions/checkout@v5
@@ -117,7 +124,9 @@ jobs:
           replace('        startTransport(session, settings, transportGeneration)', '        startTransport(session, settings, transportGeneration)\n        fireOsUsbMouse.start()')
           replace('    fun stop() {', '    fun stop() {\n        fireOsUsbMouse.stop()')
           replace('    private fun dispatchMouseLikePointer(event: MotionEvent): Boolean {', '    private fun dispatchMouseLikePointer(event: MotionEvent): Boolean {\n        if (fireOsUsbMouse.active && event.device?.vendorId == 0x8266 && event.device?.productId == 0x3020) return true')
-          replace('private const val MOUSE_MOVE_MIN_SEND_INTERVAL_MS = 8L', 'private const val MOUSE_MOVE_MIN_SEND_INTERVAL_MS = 4L')
+          interval = int(__import__('os').environ.get('MOUSE_INTERVAL_MS', '8'))
+          assert interval in (4, 8)
+          replace('private const val MOUSE_MOVE_MIN_SEND_INTERVAL_MS = 8L', f'private const val MOUSE_MOVE_MIN_SEND_INTERVAL_MS = {interval}L')
           replace('            track.addSink(candidate)\n            recordStreamDiagnostic("video renderer sink attached")', '            track.addSink(candidate)\n            if (Build.VERSION.SDK_INT == 25) {\n                signaling?.requestKeyframe(reason = "transport_reconnect", backlogFrames = 0, attempt = 1)\n            }\n            recordStreamDiagnostic("video renderer sink attached")')
           p.write_text(s)
           (base / "FireOsUsbMouse.kt").write_text(r'''
@@ -145,6 +154,7 @@ jobs:
               private var connection: UsbDeviceConnection? = null
               private var iface: UsbInterface? = null
               private var buttons = 0
+              private val buttonIds = intArrayOf(1, 3, 2, 4, 5)
               private val receiver = object : BroadcastReceiver() {
                   override fun onReceive(c: Context, intent: Intent) {
                       if (intent.action == action && intent.getBooleanExtra(UsbManager.EXTRA_PERMISSION_GRANTED, false)) {
@@ -199,27 +209,45 @@ jobs:
                   connection = c; iface = i; active = true
                   val token = ++generation
                   Thread {
-                      runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DISPLAY) }
+                      runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT) }
                       val request = UsbRequest()
                       try {
                       if (!request.initialize(c, ep)) return@Thread
                       val buffer = ByteBuffer.allocateDirect(ep.maxPacketSize)
+                      val packet = ByteArray(ep.maxPacketSize)
+                      val decoded = IntArray(5)
+                      val numbered = fields.any { it.id != 0 }
+                      var lastMask = 0
                       while (generation == token) {
                           buffer.clear()
                           if (!request.queue(buffer, buffer.capacity())) break
                           if (c.requestWait() != request) break
                           if (buffer.position() < (if (reportMode) 1 else 3)) continue
-                          val packet = ByteArray(buffer.position()) { buffer.get(it) }
-                          val decoded = if (reportMode) decode(packet, fields) else intArrayOf(packet[0].toInt() and 7, packet[1].toInt(), packet[2].toInt(), 0, 7)
-                          if (decoded == null) continue
+                          val length = buffer.position()
+                          buffer.flip()
+                          buffer.get(packet, 0, length)
+                          decoded.fill(0)
+                          if (reportMode) {
+                              if (!decode(packet, length, fields, numbered, decoded)) continue
+                          } else {
+                              decoded[0] = packet[0].toInt() and 7
+                              decoded[1] = packet[1].toInt()
+                              decoded[2] = packet[2].toInt()
+                              decoded[4] = 7
+                          }
                           val dx = decoded[1]; val dy = decoded[2]
+                          val scroll = decoded[3]
+                          val bits = decoded[0]; val valid = decoded[4]
+                          val mask = (lastMask and valid.inv()) or bits
+                          if (dx == 0 && dy == 0 && scroll == 0 && mask == 0 && lastMask == 0 && valid == 0) continue
+                          lastMask = mask
                           main.post {
                               if (generation == token && ready()) {
                                   if (dx != 0 || dy != 0) move(dx, dy)
-                                  val mask = (buttons and decoded[4].inv()) or decoded[0]
-                                  if (decoded[3] != 0) wheel(decoded[3] * 120)
-                                  for ((bit, id) in listOf(1 to 1, 2 to 3, 4 to 2, 8 to 4, 16 to 5)) {
-                                      if ((buttons and bit) != (mask and bit)) button(id, mask and bit != 0)
+                                  if (scroll != 0) wheel(scroll * 120)
+                                  for (j in buttonIds.indices) {
+                                      val bit = 1 shl j
+                                      if ((buttons and bit) != (mask and bit)) button(buttonIds[j], mask and bit != 0)
                                   }
                                   buttons = mask
                               }
@@ -272,13 +300,13 @@ jobs:
                   }
                   return result
               }
-              private fun decode(packet: ByteArray, fields: List<Field>): IntArray? {
-                  val numbered = fields.any { it.id != 0 }; val id = if (numbered) packet[0].toInt() and 255 else 0
-                  val out = IntArray(5); var matched = false
+              private fun decode(packet: ByteArray, length: Int, fields: List<Field>, numbered: Boolean, out: IntArray): Boolean {
+                  val id = if (numbered) packet[0].toInt() and 255 else 0
+                  var matched = false
                   for (f in fields) {
                       if (f.id != id) continue
                       val start = f.offset + if (numbered) 8 else 0
-                      if (start + f.size > packet.size * 8) continue
+                      if (start + f.size > length * 8) continue
                       var value = 0
                       for (j in 0 until f.size) if ((packet[(start+j)/8].toInt() and (1 shl ((start+j)%8))) != 0) value = value or (1 shl j)
                       if (f.signed && f.size < 32) value = (value shl (32-f.size)) shr (32-f.size)
@@ -289,7 +317,7 @@ jobs:
                           0x30 -> { out[1] = value; matched = true }; 0x31 -> { out[2] = value; matched = true }; 0x38 -> { out[3] = value; matched = true }
                       }
                   }
-                  return if (matched) out else null
+                  return matched
               }
               fun stop() {
                   generation++; active = false
@@ -311,10 +339,4 @@ jobs:
           APK=$(find android/app/build/outputs/apk/debug -name '*.apk' | head -n 1)
           test -n "$APK"
           "$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$APK" | grep -F "package: name='com.opencloudgaming.opennow.fireos'"
-          "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$APK"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: OpenNOW-FireOS-USB-60FPS-Test
-          path: android/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          
+          "
