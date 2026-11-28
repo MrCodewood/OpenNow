@@ -46,9 +46,11 @@ jobs:
 
           echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
 
-          yes | "$SDKMANAGER" --licenses || true
+          yes | "$SDKMANAGER" --channel=3 --licenses || true
 
-          "$SDKMANAGER" --install \
+          "$SDKMANAGER" --channel=3 --list
+
+          "$SDKMANAGER" --channel=3 --install \
             "platform-tools" \
             "platforms;android-37" \
             "cmake;3.22.1"
@@ -64,3 +66,4 @@ jobs:
         with:
           name: OpenNOW-FireOS-Test
           path: android/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
