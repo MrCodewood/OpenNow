@@ -26,12 +26,27 @@ jobs:
           distribution: temurin
           java-version: '17'
 
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+
+      - name: Restore Android SDK cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            /usr/local/lib/android/sdk/platforms/android-37.2
+            /usr/local/lib/android/sdk/build-tools/36.0.0
+            /usr/local/lib/android/sdk/cmake/3.22.1
+          key: fireos-sdk-37.2-v1-${{ runner.os }}
+
       - name: Setup Android SDK
         run: |
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" -name sdkmanager -type f | head -n 1)
 
           if [ -z "$SDKMANAGER" ]; then
             mkdir -p "$ANDROID_HOME/cmdline-tools"
+
             curl -fL --retry 3 \
               https://dl.google.com/android/repository/commandlinetools-linux-11076708_latest.zip \
               -o /tmp/android-tools.zip
@@ -48,8 +63,6 @@ jobs:
 
           yes | "$SDKMANAGER" --channel=3 --licenses || true
 
-          "$SDKMANAGER" --channel=3 --list | tee /tmp/sdk-packages.txt
-
           "$SDKMANAGER" --channel=3 --install \
             "platform-tools" \
             "platforms;android-37.2" \
@@ -59,9 +72,12 @@ jobs:
       - name: Fix CMake compatibility
         run: |
           CMAKE_BIN="$ANDROID_HOME/cmake/3.22.1/bin"
+
           test -x "$CMAKE_BIN/cmake"
+
           echo "$CMAKE_BIN" >> "$GITHUB_PATH"
           echo "CMAKE=$CMAKE_BIN/cmake" >> "$GITHUB_ENV"
+
           "$CMAKE_BIN/cmake" --version
 
       - name: Adjust Android SDK version
@@ -91,6 +107,7 @@ jobs:
         working-directory: android
         run: |
           chmod +x gradlew
+
           ./gradlew :app:checkDebugAarMetadata \
             -x :app:buildNvst
 
@@ -102,11 +119,44 @@ jobs:
             i686-linux-android \
             x86_64-linux-android
 
+      - name: Get Rust compiler version
+        id: rust-version
+        run: |
+          echo "version=$(rustc --version | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Rust build cache
+        uses: actions/cache/restore@v4
+        id: rust-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            android/nvst/target
+          key: fireos-rust-v2-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-${{ hashFiles('android/nvst/**', 'android/scripts/build_nvst.py', 'android/app/build.gradle.kts') }}
+          restore-keys: |
+            fireos-rust-v2-${{ runner.os }}-${{ steps.rust-version.outputs.version }}-
+
+      - name: Build native libraries
+        working-directory: android
+        run: |
+          ./gradlew :app:buildNvst --stacktrace
+
+      - name: Save Rust build cache
+        uses: actions/cache/save@v4
+        if: steps.rust-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            android/nvst/target
+          key: ${{ steps.rust-cache.outputs.cache-primary-key }}
+
       - name: Build APK
         working-directory: android
         run: |
           cmake --version
-          ./gradlew assembleDebug --stacktrace
+
+          ./gradlew assembleDebug --stacktrace --build-cache
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
