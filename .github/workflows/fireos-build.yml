@@ -331,14 +331,13 @@ jobs:
           }
           ''' )
           PYCODE
-      - name: Build APK
-        working-directory: android
-        run: ./gradlew assembleDebug --stacktrace --build-cache
-      - uses: actions/upload-artifact@v4
-        with:
-          name: OpenNOW-FireOS-USB-Stable-${{ env.MOUSE_INTERVAL_MS }}ms
-          path: android/app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-      - name: Verify APK (v4)
+      - name: Apply AFTMM recommended profile
         run: |
-          APK=$(find android/app/build/o
+          python3 - <<'PYCODE'
+          from pathlib import Path
+          base = Path('android/app/src/main/java/com/opencloudgaming/opennow')
+          p = base / 'AndroidRecommendedProfile.kt'
+          s = p.read_text()
+          old = '    return recommendedAndroidStreamProfile(\n        displayWidth = displayWidth,'
+          assert s.count(old) == 1
+        
